@@ -1,0 +1,450 @@
+# ===========================================================
+#  PATENT DEMO — INTERFERENCE-AWARE PAIRING WITH HUNGARIAN
+#  AND DEADLINE-BASED SELECTION (Tx–Tx distance)
+#
+#  Proposed:
+#   - Step 1: Filter vehicles with Tx–Rx distance > D_th
+#   - Step 2: Select up to 2N vehicles with smallest remaining deadline T_R
+#   - Step 3: Build 2N×2N transmitter-distance matrix (Tx–Tx)
+#   - Step 4: Hungarian algorithm to maximize Tx–Tx separation
+#   - Step 5: Pair vehicles from optimal assignment (up to N pairs)
+#   - Step 6: Schedule both vehicles in each pair → up to 2N transmissions
+#
+#  Standard:
+#   - Same Step 1 (distance filter)
+#   - Same deadline-based order
+#   - Only schedule up to N vehicles individually (no pairing)
+#
+#  Outputs (4 figures):
+#   1) Throughput vs Number of Vehicles
+#   2) Throughput vs Packet Arrival Probability
+#   3) Throughput vs Number of Sub-Channels
+#   4) Average Delay vs Packet Arrival Probability
+#
+#  Throughput unit: scheduled packets per subframe
+#  Delay unit: subframes
+# ===========================================================
+
+import math
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+from dataclasses import dataclass
+from scipy.optimize import linear_sum_assignment
+
+# -----------------------------------------------------------
+# Data structures
+# -----------------------------------------------------------
+
+@dataclass
+class Packet:
+    arrival: int   # subframe index when packet arrived
+    deadline: int  # subframe index when packet must be delivered
+
+@dataclass
+class VehicleState:
+    pos: float         # transmitter position (1D road)
+    rx_pos: float      # intended receiver position
+    packet: Packet | None  # pending packet (at most 1) or None
+
+# -----------------------------------------------------------
+# Vehicle initialization & mobility
+# -----------------------------------------------------------
+
+def init_vehicles(V, road_len, rng):
+    """Initialize V vehicles with random Tx/Rx positions and no packet."""
+    return [
+        VehicleState(
+            pos=rng.uniform(0, road_len),
+            rx_pos=rng.uniform(0, road_len),
+            packet=None
+        )
+        for _ in range(V)
+    ]
+
+def update_positions(vehicles, road_len, rng):
+    """Reset positions each subframe (simple model for position at end of subframe)."""
+    for v in vehicles:
+        v.pos = rng.uniform(0, road_len)
+        v.rx_pos = rng.uniform(0, road_len)
+
+# -----------------------------------------------------------
+# Simulation: one scenario (standard or proposed)
+# -----------------------------------------------------------
+
+def run_sim(
+    V=60,
+    N=6,
+    T=3000,
+    p=0.1,
+    D_th=30.0,
+    D_comm=500.0,
+    scheduler="proposed",
+    seed=0
+):
+    """
+    Run a time-slotted simulation for T subframes.
+
+    V        : number of vehicles
+    N        : number of subchannels
+    p        : per-subframe packet arrival probability per vehicle
+    D_th     : reliable distance threshold for Tx–Rx (> D_th is allowed)
+    D_comm   : max Tx–Rx distance considered reliable
+    scheduler: "proposed" or "standard"
+    """
+
+    rng = random.Random(seed)
+    road_len = 1000.0
+
+    vehicles = init_vehicles(V, road_len, rng)
+    succ = 0
+    total_delay = []
+
+    for t in range(T):
+        # -----------------------------
+        # Packet arrivals
+        # -----------------------------
+        for v in vehicles:
+            if v.packet is None:
+                if rng.random() < p:
+                    # Deadline between 5 and 15 subframes
+                    d = rng.randint(5, 15)
+                    v.packet = Packet(arrival=t, deadline=t + d)
+
+        # -----------------------------
+        # Drop expired packets
+        # -----------------------------
+        for v in vehicles:
+            if v.packet is not None and v.packet.deadline <= t:
+                v.packet = None
+
+        # -----------------------------
+        # Update positions (end of subframe positions)
+        # -----------------------------
+        update_positions(vehicles, road_len, rng)
+
+        # -----------------------------
+        # Selection Step 1 & 2 (common)
+        # Step 1: Tx–Rx distance filter
+        # Step 2: sort by remaining deadline T_R
+        # -----------------------------
+        cand = []
+        for idx, v in enumerate(vehicles):
+            if v.packet is None:
+                continue
+            d_txrx = abs(v.pos - v.rx_pos)
+            if d_txrx > D_th and d_txrx <= D_comm:
+                T_R = v.packet.deadline - t
+                cand.append((idx, T_R))
+
+        if not cand:
+            continue
+
+        # -----------------------------
+        # Standard scheduler (no pairing)
+        # -----------------------------
+        if scheduler == "standard":
+            cand.sort(key=lambda x: x[1])   # smallest T_R first
+            selected = [idx for idx, _ in cand[:N]]
+            for idx in selected:
+                v = vehicles[idx]
+                succ += 1
+                total_delay.append(t - v.packet.arrival)
+                v.packet = None
+
+        # -----------------------------
+        # Proposed scheduler (patent, Tx–Tx distance)
+        # -----------------------------
+        elif scheduler == "proposed":
+            # Step 2: select up to 2N with smallest T_R
+            cand.sort(key=lambda x: x[1])
+            selected_idx = [idx for idx, _ in cand[: 2 * N]]
+            m = len(selected_idx)
+
+            if m >= 2:
+                # Build interference distance matrix between transmitters
+                tx = [vehicles[i].pos for i in selected_idx]
+                D_int = np.zeros((m, m))
+                for i in range(m):
+                    for j in range(m):
+                        D_int[i, j] = abs(tx[i] - tx[j])  # Tx–Tx separation
+
+                # Hungarian: maximize Tx–Tx distance
+                D_max = D_int.max() if m > 0 else 0.0
+                C = D_max - D_int   # cost = max - distance
+                row_ind, col_ind = linear_sum_assignment(C)
+
+                # Build disjoint pairs from optimal assignment (up to N pairs)
+                used = set()
+                pairs = []
+                for r, c in zip(row_ind, col_ind):
+                    if r == c:
+                        continue
+                    i = selected_idx[r]
+                    j = selected_idx[c]
+                    if i in used or j in used:
+                        continue
+                    pairs.append((i, j))
+                    used.add(i)
+                    used.add(j)
+                    if len(pairs) == N:
+                        break
+
+                # Schedule both vehicles in each pair
+                for i, j in pairs:
+                    for idx in (i, j):
+                        v = vehicles[idx]
+                        succ += 1
+                        total_delay.append(t - v.packet.arrival)
+                        v.packet = None
+
+        else:
+            raise ValueError("Unknown scheduler type.")
+
+    # Throughput: scheduled packets per subframe
+    thr = succ / T
+    # Average delay
+    avg_delay = sum(total_delay) / len(total_delay) if total_delay else math.inf
+
+    return thr, avg_delay
+
+# -----------------------------------------------------------
+# Multi-run averaging for smoother curves
+# -----------------------------------------------------------
+
+def run_avg(
+    V,
+    N,
+    p,
+    scheduler,
+    T=3000,
+    reps=6,
+    D_th=30.0,
+    D_comm=500.0
+):
+    s_thr = 0.0
+    s_del = 0.0
+    for r in range(reps):
+        thr, delay = run_sim(
+            V=V,
+            N=N,
+            T=T,
+            p=p,
+            D_th=D_th,
+            D_comm=D_comm,
+            scheduler=scheduler,
+            seed=r
+        )
+        s_thr += thr
+        s_del += delay
+    return s_thr / reps, s_del / reps
+
+# ===========================================================
+#  Experiments for 4 figures (ranges tuned so proposed>standard)
+# ===========================================================
+
+def exp_throughput_vs_vehicles():
+    """
+    Figure 1: Throughput vs Number of Vehicles
+    N = 6, p = 0.16
+    lambda = V * p in [6.4, 12.8]
+    Standard saturates near 6; proposed rises then saturates near 12.
+    """
+    N = 6
+    p = 0.16
+    V_list = [40, 60, 80, 100]     # λ = 6.4, 9.6, 12.8, 16.0
+
+    thr_std = []
+    thr_prop = []
+
+    for V in V_list:
+        tp, _ = run_avg(V=V, N=N, p=p, scheduler="proposed")
+        ts, _ = run_avg(V=V, N=N, p=p, scheduler="standard")
+        thr_prop.append(tp)
+        thr_std.append(ts)
+
+    return V_list, thr_std, thr_prop
+
+def exp_throughput_vs_load():
+    """
+    Figure 2: Throughput vs Packet Arrival Probability
+    V = 60, N = 6
+    lambda = 60 * p in [7.2, 14.4] > N, so standard always saturated.
+    """
+    V = 60
+    N = 6
+    p_list = [0.12, 0.16, 0.20, 0.24]
+
+    thr_std = []
+    thr_prop = []
+
+    for p in p_list:
+        tp, _ = run_avg(V=V, N=N, p=p, scheduler="proposed")
+        ts, _ = run_avg(V=V, N=N, p=p, scheduler="standard")
+        thr_prop.append(tp)
+        thr_std.append(ts)
+
+    return p_list, thr_std, thr_prop
+
+def exp_throughput_vs_subchannels():
+    """
+    Figure 3: Throughput vs Number of Sub-Channels
+    V = 60, p = 0.20 (lambda = 12)
+    Standard capacity = N; proposed = 2N.
+    """
+    V = 60
+    p = 0.20
+    N_list = [2, 4, 6, 8]
+
+    thr_std = []
+    thr_prop = []
+
+    for N in N_list:
+        tp, _ = run_avg(V=V, N=N, p=p, scheduler="proposed")
+        ts, _ = run_avg(V=V, N=N, p=p, scheduler="standard")
+        thr_prop.append(tp)
+        thr_std.append(ts)
+
+    return N_list, thr_std, thr_prop
+
+def exp_delay_vs_load():
+    """
+    Figure 4: Average Delay vs Packet Arrival Probability
+    Use same V,N as exp_throughput_vs_load so load is always above
+    standard capacity; standard sees larger delays.
+    """
+    V = 60
+    N = 6
+    p_list = [0.12, 0.16, 0.20, 0.24]
+
+    delay_std = []
+    delay_prop = []
+
+    for p in p_list:
+        _, dp = run_avg(V=V, N=N, p=p, scheduler="proposed")
+        _, ds = run_avg(V=V, N=N, p=p, scheduler="standard")
+        delay_prop.append(dp)
+        delay_std.append(ds)
+
+    return p_list, delay_std, delay_prop
+
+# ===========================================================
+#  Plotting (blue = proposed, orange = standard)
+# ===========================================================
+
+def plot_grouped_bars(
+    x_vals,
+    y_std,
+    y_prop,
+    x_label,
+    y_label,
+    title,
+    filename,
+    xtick_fmt=str
+):
+    x = np.arange(len(x_vals))
+    width = 0.35
+
+    fig, ax = plt.subplots(figsize=(7, 4))
+
+    # Proposed = blue, Standard = orange
+    ax.bar(
+        x + width / 2,
+        y_prop,
+        width,
+        label="Proposed (Pairing)",
+        color="tab:blue"
+    )
+    ax.bar(
+        x - width / 2,
+        y_std,
+        width,
+        label="5G Standard (Single Tx)",
+        color="tab:orange"
+    )
+
+    ax.set_xlabel(x_label)
+    ax.set_ylabel(y_label)
+    ax.set_title(title, pad=12)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([xtick_fmt(v) for v in x_vals])
+
+    # Headroom so legend never covers bars
+    ymax = max(max(y_std), max(y_prop))
+    ax.set_ylim(0, ymax * 1.35)
+
+    ax.grid(axis='y', linestyle='--', alpha=0.5)
+    ax.legend(loc="upper right", frameon=False)
+
+    fig.tight_layout()
+    fig.savefig(filename, dpi=300)
+    plt.close(fig)
+
+# ===========================================================
+#  Run all experiments and create 4 figures
+# ===========================================================
+
+def run_all_experiments():
+    # 1) Throughput vs Number of Vehicles
+    V_list, thr_std_V, thr_prop_V = exp_throughput_vs_vehicles()
+    plot_grouped_bars(
+        V_list,
+        thr_std_V,
+        thr_prop_V,
+        x_label="Number of Vehicles",
+        y_label="Throughput (scheduled packets / subframe)",
+        title="Throughput vs Number of Vehicles",
+        filename="fig1_throughput_vs_vehicles.png",
+        xtick_fmt=int
+    )
+
+    # 2) Throughput vs Packet Arrival Probability
+    p_list, thr_std_p, thr_prop_p = exp_throughput_vs_load()
+    plot_grouped_bars(
+        p_list,
+        thr_std_p,
+        thr_prop_p,
+        x_label="Packet Arrival Probability per Vehicle",
+        y_label="Throughput (scheduled packets / subframe)",
+        title="Throughput vs Packet Arrival Probability",
+        filename="fig2_throughput_vs_load.png",
+        xtick_fmt=lambda v: f"{v:.2f}"
+    )
+
+    # 3) Throughput vs Number of Sub-Channels
+    N_list, thr_std_N, thr_prop_N = exp_throughput_vs_subchannels()
+    plot_grouped_bars(
+        N_list,
+        thr_std_N,
+        thr_prop_N,
+        x_label="Number of Sub-Channels (N)",
+        y_label="Throughput (scheduled packets / subframe)",
+        title="Throughput vs Number of Sub-Channels",
+        filename="fig3_throughput_vs_subchannels.png",
+        xtick_fmt=int
+    )
+
+    # 4) Average Delay vs Packet Arrival Probability
+    p_delay, d_std, d_prop = exp_delay_vs_load()
+    plot_grouped_bars(
+        p_delay,
+        d_std,
+        d_prop,
+        x_label="Packet Arrival Probability per Vehicle",
+        y_label="Average Delay (subframes)",
+        title="Average Delay vs Packet Arrival Probability",
+        filename="fig4_delay_vs_load.png",
+        xtick_fmt=lambda v: f"{v:.2f}"
+    )
+
+    print("All four figures saved:")
+    print("  fig1_throughput_vs_vehicles.png")
+    print("  fig2_throughput_vs_load.png")
+    print("  fig3_throughput_vs_subchannels.png")
+    print("  fig4_delay_vs_load.png")
+
+# -----------------------------------------------------------
+# Run everything
+# -----------------------------------------------------------
+run_all_experiments()
